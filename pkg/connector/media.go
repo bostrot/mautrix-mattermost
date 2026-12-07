@@ -123,6 +123,25 @@ func (c *MattermostClient) convertPost(ctx context.Context, intent bridgev2.Matr
 		})
 	}
 
+	// Mirror inline images (GIF picker posts) and take them out of the text.
+	images, message := convertInlineImages(ctx, intent, roomID, post)
+	for i, content := range images {
+		partID := networkid.PartID(fmt.Sprintf("img_%d", i))
+		if len(parts) == 0 {
+			partID = ""
+		}
+		parts = append(parts, &bridgev2.ConvertedMessagePart{
+			ID:      partID,
+			Type:    event.EventMessage,
+			Content: content,
+		})
+	}
+	if message != post.Message {
+		textPost := *post
+		textPost.Message = message
+		post = &textPost
+	}
+
 	// Convert text body: the message plus any integration attachments.
 	if postMarkdown(post) != "" {
 		if len(parts) > 0 {
