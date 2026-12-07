@@ -84,6 +84,18 @@ func (p *Post) Timestamp() time.Time {
 type PostMetadata struct {
 	Files     []*FileInfo `json:"files,omitempty"`
 	Reactions []*Reaction `json:"reactions,omitempty"`
+	// Images lists the external images the post shows inline (Markdown
+	// images, GIF picker posts), keyed by URL. The server only adds a URL
+	// once it has fetched it and found an image.
+	Images map[string]*PostImage `json:"images,omitempty"`
+}
+
+// PostImage describes an external image shown inline in a post.
+type PostImage struct {
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Format     string `json:"format"`
+	FrameCount int    `json:"frame_count,omitempty"`
 }
 
 // FileInfo describes a file attached to a post.
