@@ -49,7 +49,7 @@ func TestRestoreNoticeQueuesResyncBeforeNotice(t *testing.T) {
 				ChannelID: "c1",
 			}
 			close(feed)
-			c.processEvents(context.Background(), feed, nil)
+			c.processEvents(context.Background(), feed, nil, nil)
 
 			if len(order) != 2 || order[0] != "resync" || order[1] != "message" {
 				t.Fatalf("order = %v, want resync before message", order)
