@@ -28,6 +28,11 @@ func (c *MattermostClient) FetchMessages(ctx context.Context, params bridgev2.Fe
 		return nil, err
 	}
 
+	// Catch-up backfill into an archived room needs its authors' ghosts to be
+	// able to post (see allowArchivedPosting).
+	archived := c.channelArchived(channelID)
+	authors := map[string]bool{}
+
 	var intent bridgev2.MatrixAPI
 	if c.UserLogin != nil && c.UserLogin.Bridge != nil {
 		intent = c.UserLogin.Bridge.Bot
@@ -50,6 +55,7 @@ func (c *MattermostClient) FetchMessages(ctx context.Context, params bridgev2.Fe
 		if isFromMe && c.UserLogin != nil {
 			sender.SenderLogin = c.UserLogin.ID
 		}
+		authors[post.UserID] = true
 
 		ts := post.Timestamp()
 		if ts.IsZero() {
@@ -73,7 +79,7 @@ func (c *MattermostClient) FetchMessages(ctx context.Context, params bridgev2.Fe
 			Sender:           sender,
 			ID:               networkid.MessageID(post.ID),
 			Timestamp:        ts,
-			Reactions:        c.backfillReactions(post),
+			Reactions:        c.backfillReactionsFor(post, authors),
 		})
 	}
 
@@ -88,6 +94,10 @@ func (c *MattermostClient) FetchMessages(ctx context.Context, params bridgev2.Fe
 			allFromMe = false
 			break
 		}
+	}
+
+	if archived {
+		c.allowArchivedPosting(ctx, params.Portal.MXID, authors)
 	}
 
 	return &bridgev2.FetchMessagesResponse{
@@ -107,6 +117,12 @@ func (c *MattermostClient) FetchMessages(ctx context.Context, params bridgev2.Fe
 // user and emoji are dropped. The emoji is converted exactly as for live
 // reactions, and the sender is built the same way as for the message itself.
 func (c *MattermostClient) backfillReactions(post *mattermost.Post) []*bridgev2.BackfillReaction {
+	return c.backfillReactionsFor(post, nil)
+}
+
+// backfillReactionsFor is backfillReactions for a room that may need
+// allowArchivedPosting. The reacting users are added to authors, if given.
+func (c *MattermostClient) backfillReactionsFor(post *mattermost.Post, authors map[string]bool) []*bridgev2.BackfillReaction {
 	if post == nil || post.Metadata == nil || len(post.Metadata.Reactions) == 0 {
 		return nil
 	}
@@ -129,6 +145,9 @@ func (c *MattermostClient) backfillReactions(post *mattermost.Post) []*bridgev2.
 			if c.UserLogin != nil {
 				sender.SenderLogin = c.UserLogin.ID
 			}
+		}
+		if authors != nil {
+			authors[r.UserID] = true
 		}
 		var ts time.Time // zero: bridgev2 places it just after the message
 		if r.CreateAt > 0 {

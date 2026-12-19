@@ -54,6 +54,7 @@ type MattermostClient struct {
 	threadRootFn     func(threadMXID string) string
 	readNowFn        func() time.Time
 	queueReceiptFn   func(bridgev2.RemoteEvent)
+	queuePostedFn    func(bridgev2.RemoteEvent)
 
 	// mentions caches username lookups for @mentions (see mentions.go).
 	mentions mentionCache
@@ -324,6 +325,12 @@ func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any,
 				}
 				c.mu.Unlock()
 			}
+			// A restore notice can arrive before the lifecycle resync lifts
+			// the archive overrides. Queue the resync first, for whichever
+			// account restored the channel, so the notice is not refused.
+			if restored := c.restoreChannelFromNotice(evt.Post.Type, evt.ChannelID); restored != nil {
+				c.queueChannelResync(restored)
+			}
 			isFromMe := c.UserID != "" && evt.Post.UserID == c.UserID
 			sender := bridgev2.EventSender{
 				Sender:   networkid.UserID(evt.Post.UserID),
@@ -332,7 +339,7 @@ func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any,
 			if isFromMe {
 				sender.SenderLogin = c.UserLogin.ID
 			}
-			c.UserLogin.QueueRemoteEvent(&simplevent.Message[*mattermost.Post]{
+			msg := &simplevent.Message[*mattermost.Post]{
 				EventMeta: simplevent.EventMeta{
 					Type:         bridgev2.RemoteEventMessage,
 					CreatePortal: true,
@@ -346,7 +353,12 @@ func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any,
 				ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *mattermost.Post) (*bridgev2.ConvertedMessage, error) {
 					return c.convertPost(ctx, intent, portal.MXID, data)
 				},
-			})
+			}
+			if c.queuePostedFn != nil {
+				c.queuePostedFn(msg)
+			} else {
+				c.UserLogin.QueueRemoteEvent(msg)
+			}
 
 		case *mattermost.PostEditedEvent:
 			if evt.Post == nil {
