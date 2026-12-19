@@ -219,8 +219,13 @@ func GetUsersByUsernames(serverURL, token string, usernames []string) ([]*User, 
 
 // GetTeams returns the list of teams the authenticated user belongs to.
 func GetTeams(serverURL, token, userID string) ([]*Team, error) {
+	return GetTeamsContext(context.Background(), serverURL, token, userID)
+}
+
+// GetTeamsContext is GetTeams with a context, so a sync can be cancelled.
+func GetTeamsContext(ctx context.Context, serverURL, token, userID string) ([]*Team, error) {
 	var teams []*Team
-	if err := doGet(serverURL, token, "/api/v4/users/"+userID+"/teams", &teams); err != nil {
+	if err := doGetContext(ctx, serverURL, token, "/api/v4/users/"+userID+"/teams", &teams); err != nil {
 		return nil, err
 	}
 	return teams, nil
@@ -229,9 +234,15 @@ func GetTeams(serverURL, token, userID string) ([]*Team, error) {
 // GetChannelsForUser returns all channels the user is a member of in a given team.
 // This includes public, private, DM and group channels.
 func GetChannelsForUser(serverURL, token, userID, teamID string) ([]*Channel, error) {
+	return GetChannelsForUserContext(context.Background(), serverURL, token, userID, teamID)
+}
+
+// GetChannelsForUserContext is GetChannelsForUser with a context, so a sync
+// can be cancelled.
+func GetChannelsForUserContext(ctx context.Context, serverURL, token, userID, teamID string) ([]*Channel, error) {
 	var channels []*Channel
 	path := fmt.Sprintf("/api/v4/users/%s/teams/%s/channels", userID, teamID)
-	if err := doGet(serverURL, token, path, &channels); err != nil {
+	if err := doGetContext(ctx, serverURL, token, path, &channels); err != nil {
 		return nil, err
 	}
 	return channels, nil

@@ -37,6 +37,7 @@ type MattermostClient struct {
 	channels map[string]*mattermost.Channel // keyed by channel ID
 	users    map[string]*mattermost.User    // keyed by user ID
 	cancel   context.CancelFunc             // stops the current connection and its workers
+	loopDone chan struct{}                  // closed when that connection's connectLoop has fully exited
 
 	// previews caches resolved Mattermost permalink cards. A message must never
 	// fail because a preview could not be built, so failures are cached too.
@@ -207,12 +208,16 @@ func (c *MattermostClient) Connect(ctx context.Context) {
 		ctx = c.UserLogin.Log.WithContext(bridge.BackgroundCtx)
 	}
 	c.mu.Lock()
+	// A Disconnect that timed out leaves cancel set until the old loop exits;
+	// until then a second loop is not started on this client.
 	if c.cancel != nil {
 		c.mu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
+	loopDone := make(chan struct{})
+	c.loopDone = loopDone
 	c.mu.Unlock()
 	if c.UserID == "" {
 		id, _, err := mattermost.GetSelfContext(ctx, c.serverURL(), c.Token)
@@ -222,10 +227,10 @@ func (c *MattermostClient) Connect(ctx context.Context) {
 	}
 	// Before anything is synced, so names come out in the right format.
 	c.resolveNameFormat(c.UserLogin.Log)
-	go c.connectLoop(ctx, cancel, interval)
+	go c.connectLoop(ctx, cancel, interval, loopDone)
 }
 
-func (c *MattermostClient) connectLoop(ctx context.Context, cancel context.CancelFunc, interval time.Duration) {
+func (c *MattermostClient) connectLoop(ctx context.Context, cancel context.CancelFunc, interval time.Duration, loopDone chan<- struct{}) {
 	var workers sync.WaitGroup
 	defer func() {
 		cancel()
@@ -233,6 +238,7 @@ func (c *MattermostClient) connectLoop(ctx context.Context, cancel context.Cance
 		c.mu.Lock()
 		c.cancel = nil
 		c.mu.Unlock()
+		close(loopDone)
 	}()
 	hints := make(chan channelLifecycleHint, 100)
 	workers.Go(func() { c.runChannelLifecycle(ctx, hints) })
@@ -262,7 +268,10 @@ func (c *MattermostClient) connectLoop(ctx context.Context, cancel context.Cance
 			c.client = cl
 			c.mu.Unlock()
 			stopClose := context.AfterFunc(ctx, cl.Close)
-			c.processEvents(ctx, cl.Events, submit) // blocks until WS closes
+			// run under the loop's worker group so Disconnect waits for a
+			// channel sync it started, and give it the loop's context.
+			spawn := func(task func()) { workers.Go(task) }
+			c.processEvents(ctx, cl.Events, submit, spawn) // blocks until WS closes
 			stopClose()
 			if ctx.Err() != nil {
 				return
@@ -294,7 +303,7 @@ func (c *MattermostClient) connectLoop(ctx context.Context, cancel context.Cance
 	}
 }
 
-func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any, submitLifecycle func(channelLifecycleHint)) {
+func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any, submitLifecycle func(channelLifecycleHint), spawn func(func())) {
 	for raw := range events {
 		if ctx.Err() != nil {
 			continue // drain the socket reader on shutdown
@@ -305,7 +314,12 @@ func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any,
 			c.UserLogin.BridgeState.Send(status.BridgeState{
 				StateEvent: status.StateConnected,
 			})
-			go c.syncChannels()
+			sync := func() { c.syncChannels(ctx) }
+			if spawn != nil {
+				spawn(sync)
+			} else {
+				go sync()
+			}
 
 		case *mattermost.PostedEvent:
 			if evt.Post == nil {
@@ -518,16 +532,22 @@ func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any,
 				Error:      "mm-auth-error",
 				Message:    evt.Message,
 			})
-			c.Disconnect()
+			// Called from the loop itself, so it cannot wait for the loop.
+			c.stopConnection(false)
 		}
 	}
 
 }
 
-// syncChannels fetches all teams + channels for the user and queues ChatResync events.
-func (c *MattermostClient) syncChannels() {
-	teams, err := mattermost.GetTeams(c.serverURL(), c.Token, c.UserID)
-	if err != nil {
+// syncChannels fetches all teams + channels for the user and queues ChatResync
+// events. ctx is the connection loop's context: cancellation stops the sync
+// and nothing is queued after it.
+func (c *MattermostClient) syncChannels(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	teams, err := mattermost.GetTeamsContext(ctx, c.serverURL(), c.Token, c.UserID)
+	if err != nil || ctx.Err() != nil {
 		return
 	}
 
@@ -535,13 +555,22 @@ func (c *MattermostClient) syncChannels() {
 
 	// Spaces first, so channels have their parent space when they sync.
 	for _, team := range teams {
+		if ctx.Err() != nil {
+			return
+		}
 		c.queueTeamResync(team)
 	}
 
 	for _, team := range teams {
-		channels, err := mattermost.GetChannelsForUser(c.serverURL(), c.Token, c.UserID, team.ID)
+		if ctx.Err() != nil {
+			return
+		}
+		channels, err := mattermost.GetChannelsForUserContext(ctx, c.serverURL(), c.Token, c.UserID, team.ID)
 		if err != nil {
 			continue
+		}
+		if ctx.Err() != nil {
+			return
 		}
 
 		c.mu.Lock()
@@ -554,6 +583,9 @@ func (c *MattermostClient) syncChannels() {
 		c.mu.Unlock()
 
 		for _, ch := range channels {
+			if ctx.Err() != nil {
+				return
+			}
 			if seenChannels[ch.ID] {
 				continue // DMs appear in multiple teams
 			}
@@ -563,12 +595,35 @@ func (c *MattermostClient) syncChannels() {
 	}
 }
 
+// disconnectWait bounds how long Disconnect waits for the connection loop to
+// stop. A handler stuck in a request without a context must not hang the
+// bridge, so a timeout is logged instead.
+var disconnectWait = 10 * time.Second
+
+// Disconnect stops the connection and waits for its loop and workers to exit,
+// so that when bridgev2 replaces this client the old loop is no longer
+// syncing channels or handling events next to the new one.
 func (c *MattermostClient) Disconnect() {
+	c.stopConnection(true)
+}
+
+// stopConnection cancels the connection. It only waits for the loop to exit
+// when wait is set; the loop itself must not wait for itself.
+func (c *MattermostClient) stopConnection(wait bool) {
 	c.mu.RLock()
-	cancel := c.cancel
+	cancel, loopDone := c.cancel, c.loopDone
 	c.mu.RUnlock()
-	if cancel != nil {
-		cancel()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	if !wait || loopDone == nil {
+		return
+	}
+	select {
+	case <-loopDone:
+	case <-time.After(disconnectWait):
+		c.UserLogin.Log.Warn().Dur("timeout", disconnectWait).Msg("Mattermost connection loop did not stop in time")
 	}
 }
 
