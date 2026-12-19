@@ -2,9 +2,13 @@ package connector
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 
@@ -70,7 +74,7 @@ func TestAuthErrorStopsConnectionWithoutWaiting(t *testing.T) {
 	feed <- &mattermost.AuthErrorEvent{Message: "expired"}
 	close(feed)
 	done := make(chan struct{})
-	go func() { c.processEvents(context.Background(), feed, nil); close(done) }()
+	go func() { c.processEvents(context.Background(), feed, nil, nil); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -95,5 +99,88 @@ func TestDisconnectStopsRealConnectionLoop(t *testing.T) {
 	c.mu.RUnlock()
 	if running {
 		t.Fatal("connection loop still registered after Disconnect returned")
+	}
+}
+
+// A hello starts a channel sync. If the server is slow to answer the teams
+// request, Disconnect must cancel it and wait for it: nothing may be queued
+// from that sync after Disconnect returns.
+func TestDisconnectCancelsHelloChannelSync(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var teamsOnce, releaseOnce sync.Once
+	teamsRequested := make(chan struct{})
+	release := make(chan struct{})
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/websocket":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			if _, _, err := conn.ReadMessage(); err != nil { // auth challenge
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"event":"hello","data":{"server_version":"test"}}`))
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		case "/api/v4/users/me/teams":
+			teamsOnce.Do(func() { close(teamsRequested) })
+			<-release // slow server; ignores the cancelled request until released
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"t1","display_name":"Team"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		releaseServer()
+		srv.Close()
+	}()
+
+	var mu sync.Mutex
+	queued := 0
+	c := &MattermostClient{
+		UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "login"}},
+		Token:     "tok", UserID: "me", baseURL: srv.URL,
+	}
+	c.displayNamesFn = func() string { return "nickname" }
+	c.queueTeamFn = func(bridgev2.RemoteEvent) { mu.Lock(); queued++; mu.Unlock() }
+	c.queueChannelFn = func(bridgev2.RemoteEvent) { mu.Lock(); queued++; mu.Unlock() }
+
+	c.Connect(context.Background())
+	select {
+	case <-teamsRequested:
+	case <-time.After(3 * time.Second):
+		t.Fatal("hello did not start a channel sync")
+	}
+
+	done := make(chan struct{})
+	go func() { c.Disconnect(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Disconnect did not cancel the slow hello sync")
+	}
+	mu.Lock()
+	got := queued
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("queued %d resyncs during Disconnect, want 0", got)
+	}
+
+	// Let the slow server answer; an old, uncancelled sync would now queue.
+	releaseServer()
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	got = queued
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("queued %d resyncs after the slow server answered", got)
 	}
 }
