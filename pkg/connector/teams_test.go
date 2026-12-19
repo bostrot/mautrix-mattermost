@@ -146,7 +146,7 @@ func TestSyncCreatesTeamSpacesBeforeChannels(t *testing.T) {
 	}
 	c.queueTeamFn = record
 	c.queueChannelFn = record
-	c.syncChannels()
+	c.syncChannels(context.Background())
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(keys, ",") != "team:t1,team:t2,c1,d1" {
@@ -178,7 +178,7 @@ func TestTeamUpdatesQueueSpaceResync(t *testing.T) {
 	c.client = &mattermost.Client{Events: feed}
 	feed <- &mattermost.TeamUpdatedEvent{Team: &mattermost.Team{ID: "t1", DisplayName: "Renamed"}}
 	close(feed)
-	c.processEvents(context.Background(), feed, nil)
+	c.processEvents(context.Background(), feed, nil, nil)
 	if len(got) != 1 {
 		t.Fatalf("queued %d events", len(got))
 	}
@@ -231,7 +231,7 @@ func TestLeaveTeamDeletesSpaceForThisLoginOnly(t *testing.T) {
 			feed <- &mattermost.LeaveTeamEvent{TeamID: "t1", UserID: "me"}
 			feed <- &mattermost.LeaveTeamEvent{TeamID: "", UserID: "me"}
 			close(feed)
-			c.processEvents(context.Background(), feed, nil)
+			c.processEvents(context.Background(), feed, nil, nil)
 			if len(got) != 1 {
 				t.Fatalf("queued %d events, want 1 (own departure only)", len(got))
 			}
