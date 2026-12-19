@@ -67,24 +67,40 @@ func (c *MattermostClient) channelArchived(channelID string) bool {
 	return ch != nil && ch.DeleteAt > 0
 }
 
-// restoreChannelFromNotice handles a system_channel_restored post for a
-// channel the cache still has as archived. It clears DeleteAt in the cache and
-// returns the restored channel so its resync can be queued before the notice
-// itself. The portal then lifts the read-only overrides first, whoever
-// restored the channel (self-restore included).
-func (c *MattermostClient) restoreChannelFromNotice(postType, channelID string) *mattermost.Channel {
+// restoreChannelFromNotice handles a system_channel_restored post. When the
+// cache still has the channel archived, it clears DeleteAt. After a restart the
+// cache may not have the channel at all: the sync does not list archived
+// channels. In that case fetch it once so the restore is still ordered before
+// the notice. The returned channel is queued for resync before the notice
+// itself, so the portal lifts the read-only overrides first, whoever restored
+// the channel (self-restore included).
+func (c *MattermostClient) restoreChannelFromNotice(ctx context.Context, postType, channelID string) *mattermost.Channel {
 	if postType != "system_channel_restored" || channelID == "" {
 		return nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	ch := c.channels[channelID]
-	if ch == nil || ch.DeleteAt <= 0 {
+	if ch != nil && ch.DeleteAt > 0 {
+		restored := *ch
+		restored.DeleteAt = 0
+		c.channels[channelID] = &restored
+		c.mu.Unlock()
+		return &restored
+	}
+	c.mu.Unlock()
+
+	ch, err := mattermost.GetChannelContext(ctx, c.serverURL(), c.Token, channelID)
+	if err != nil || ch == nil || ch.ID != channelID || ch.DeleteAt > 0 {
 		return nil
 	}
 	restored := *ch
 	restored.DeleteAt = 0
+	c.mu.Lock()
+	if c.channels == nil {
+		c.channels = make(map[string]*mattermost.Channel)
+	}
 	c.channels[channelID] = &restored
+	c.mu.Unlock()
 	return &restored
 }
 
