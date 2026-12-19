@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/bostrot/mautrix-mattermost/pkg/mattermost"
 	"maunium.net/go/mautrix/bridgev2"
@@ -85,13 +86,15 @@ func TestChannelLifecycleWorkerReconnectsOnRestore(t *testing.T) {
 		allowDelete   bool
 		status        int
 		body          string
+		tracked       bool
 		wantReconnect bool
 	}{
-		{"restored active channel", false, 200, `{"id":"channel","delete_at":0}`, true},
-		{"restore hint but still archived", false, 200, `{"id":"channel","delete_at":123}`, false},
-		{"restore hint, probe inconclusive", false, 503, "", false},
-		{"restore hint, channel gone", false, 404, missing, false},
-		{"deleted hint on active channel", true, 200, `{"id":"channel","delete_at":0}`, false},
+		{"restored active channel", false, 200, `{"id":"channel","delete_at":0}`, true, true},
+		{"restore hint for untracked channel", false, 200, `{"id":"channel","delete_at":0}`, false, false},
+		{"restore hint but still archived", false, 200, `{"id":"channel","delete_at":123}`, true, false},
+		{"restore hint, probe inconclusive", false, 503, "", true, false},
+		{"restore hint, channel gone", false, 404, missing, true, false},
+		{"deleted hint on active channel", true, 200, `{"id":"channel","delete_at":0}`, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -108,15 +111,74 @@ func TestChannelLifecycleWorkerReconnectsOnRestore(t *testing.T) {
 			defer srv.Close()
 			reconnects := make(chan struct{}, 4)
 			login := &bridgev2.UserLogin{UserLogin: &database.UserLogin{}}
+			channels := map[string]*mattermost.Channel{}
+			if tc.tracked {
+				channels["channel"] = &mattermost.Channel{ID: "channel"}
+			}
 			c := &MattermostClient{
 				UserLogin: login, baseURL: srv.URL, Token: "fixture", UserID: "user",
-				channels:    map[string]*mattermost.Channel{},
+				channels:    channels,
 				reconnectFn: func() { reconnects <- struct{}{} },
 			}
-			c.processLifecycleHint(context.Background(), channelLifecycleHint{channelID: "channel", allowDelete: tc.allowDelete}, func(bridgev2.RemoteEvent) {})
-			if got := len(reconnects) > 0; got != tc.wantReconnect {
+			if got := c.processLifecycleHint(context.Background(), channelLifecycleHint{channelID: "channel", allowDelete: tc.allowDelete}, func(bridgev2.RemoteEvent) {}); got != tc.wantReconnect {
 				t.Fatalf("reconnect=%v want %v", got, tc.wantReconnect)
 			}
 		})
+	}
+}
+
+// Two restore hints queued together should cause one reconnect when the
+// queue is empty, not one reconnect (and full hello sync) per channel.
+func TestChannelLifecycleWorkerCoalescesRestoreReconnects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/channels/ch1", "/api/v4/channels/ch2":
+			fmt.Fprint(w, `{"id":"`+r.URL.Path[len("/api/v4/channels/"):]+`","delete_at":0}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	reconnects := make(chan struct{}, 4)
+	var queued []bridgev2.RemoteEvent
+	c := &MattermostClient{
+		UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{}},
+		baseURL:   srv.URL, Token: "fixture", UserID: "user",
+		channels:         map[string]*mattermost.Channel{"ch1": {ID: "ch1"}, "ch2": {ID: "ch2"}},
+		reconnectFn:      func() { reconnects <- struct{}{} },
+		queueLifecycleFn: func(evt bridgev2.RemoteEvent) { queued = append(queued, evt) },
+	}
+
+	hints := make(chan channelLifecycleHint, 2)
+	hints <- channelLifecycleHint{channelID: "ch1"}
+	hints <- channelLifecycleHint{channelID: "ch2"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.runChannelLifecycle(ctx, hints)
+		close(done)
+	}()
+
+	select {
+	case <-reconnects:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("no reconnect after restore hints")
+	}
+	select {
+	case <-reconnects:
+		cancel()
+		t.Fatal("two queued restore hints caused a second reconnect")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	if len(queued) != 2 {
+		t.Fatalf("queued %d resyncs, want 2", len(queued))
 	}
 }

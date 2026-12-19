@@ -54,6 +54,7 @@ type MattermostClient struct {
 	threadRootFn     func(threadMXID string) string
 	readNowFn        func() time.Time
 	reconnectFn      func()
+	queueLifecycleFn func(bridgev2.RemoteEvent)
 	queueReceiptFn   func(bridgev2.RemoteEvent)
 
 	// mentions caches username lookups for @mentions (see mentions.go).
