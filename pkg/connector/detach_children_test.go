@@ -1,65 +1,46 @@
 package connector
 
 import (
-	"context"
-	"errors"
 	"testing"
 
+	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
-type fakeStore struct {
-	children []*database.Portal
-	updated  []*database.Portal
-	getErr   error
-	updErr   error
-}
-
-func (f *fakeStore) GetChildren(context.Context, networkid.PortalKey) ([]*database.Portal, error) {
-	return f.children, f.getErr
-}
-
-func (f *fakeStore) Update(_ context.Context, p *database.Portal) error {
-	if f.updErr != nil {
-		return f.updErr
-	}
-	f.updated = append(f.updated, p)
-	return nil
-}
-
 // Only the space's own children are detached; a portal that belongs to another
-// parent is left alone, and the detach clears the parent rather than deleting.
-func TestDetachChildrenClearsOnlyThisSpacesLinks(t *testing.T) {
+// parent is left alone, and detaching clears the parent rather than deleting.
+// It changes the portal in place (the cached portal the framework uses), so a
+// later Save cannot write the old parent back.
+func TestClearSpaceParentClearsOnlyThisSpacesLinks(t *testing.T) {
 	space := networkid.PortalKey{ID: "team:t1", Receiver: "login"}
-	child := &database.Portal{PortalKey: networkid.PortalKey{ID: "c1", Receiver: "login"}, ParentKey: space}
-	other := &database.Portal{PortalKey: networkid.PortalKey{ID: "c2", Receiver: "login"},
-		ParentKey: networkid.PortalKey{ID: "team:t2", Receiver: "login"}}
+	child := &bridgev2.Portal{Portal: &database.Portal{
+		PortalKey: networkid.PortalKey{ID: "c1", Receiver: "login"},
+		ParentKey: space,
+		InSpace:   true,
+	}}
+	other := &bridgev2.Portal{Portal: &database.Portal{
+		PortalKey: networkid.PortalKey{ID: "c2", Receiver: "login"},
+		ParentKey: networkid.PortalKey{ID: "team:t2", Receiver: "login"},
+		InSpace:   true,
+	}}
 
-	store := &fakeStore{children: []*database.Portal{child, other}}
-	if err := detachChildren(context.Background(), store, space); err != nil {
-		t.Fatalf("detach: %v", err)
-	}
-
-	if len(store.updated) != 1 || store.updated[0] != child {
-		t.Fatalf("updated %d portals, want only the space's child", len(store.updated))
+	if !clearSpaceParent(child, space) {
+		t.Fatal("the space's child was not detached")
 	}
 	if child.ParentKey != (networkid.PortalKey{}) {
 		t.Fatalf("child parent = %+v, want cleared", child.ParentKey)
 	}
-	if other.ParentKey.ID != "team:t2" {
-		t.Fatalf("another parent's child was changed: %+v", other.ParentKey)
+	if child.InSpace {
+		t.Fatal("detached child is still marked as in the space")
 	}
-}
-
-func TestDetachChildrenReportsStoreErrors(t *testing.T) {
-	space := networkid.PortalKey{ID: "team:t1", Receiver: "login"}
-	if err := detachChildren(context.Background(), &fakeStore{getErr: errors.New("boom")}, space); err == nil {
-		t.Fatal("expected the read error")
+	if clearSpaceParent(other, space) {
+		t.Fatal("another parent's child was detached")
 	}
-	child := &database.Portal{PortalKey: networkid.PortalKey{ID: "c1"}, ParentKey: space}
-	err := detachChildren(context.Background(), &fakeStore{children: []*database.Portal{child}, updErr: errors.New("locked")}, space)
-	if err == nil {
-		t.Fatal("expected the write error")
+	if other.ParentKey.ID != "team:t2" || !other.InSpace {
+		t.Fatalf("another parent's child was changed: %+v", other)
+	}
+	if clearSpaceParent(nil, space) {
+		t.Fatal("nil child reported as detached")
 	}
 }

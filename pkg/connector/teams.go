@@ -150,13 +150,25 @@ func (c *MattermostClient) handleLeaveTeam(evt *mattermost.LeaveTeamEvent) {
 	// The space row cannot be deleted while the team's channel portals still
 	// point at it through the parent key: the delete fails and the space stays.
 	// Detaching first clears only the parent link, so the channel rooms survive.
+	// With shared portals the space is only deleted once the last login leaves;
+	// while another login remains, its channels must stay attached.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	err := c.detachSpaceChildren(ctx, key)
-	cancel()
-	if err != nil && c.UserLogin != nil {
+	otherLogins, err := c.spaceHasOtherLogins(ctx, key)
+	if err != nil {
+		if c.UserLogin != nil {
+			c.UserLogin.Log.Warn().Err(err).Str("team_id", evt.TeamID).
+				Msg("Failed to check whether other logins share the leaving team's space; keeping its channels attached")
+		}
+	} else if otherLogins {
+		if c.UserLogin != nil {
+			c.UserLogin.Log.Debug().Str("team_id", evt.TeamID).
+				Msg("Another login shares the leaving team's space; keeping its channels attached")
+		}
+	} else if err = c.detachSpaceChildren(ctx, key); err != nil && c.UserLogin != nil {
 		c.UserLogin.Log.Warn().Err(err).Str("team_id", evt.TeamID).
 			Msg("Failed to detach channels from the leaving team's space")
 	}
+	cancel()
 	c.queueTeamEvent(&simplevent.ChatDelete{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatDelete,
@@ -166,8 +178,43 @@ func (c *MattermostClient) handleLeaveTeam(evt *mattermost.LeaveTeamEvent) {
 	})
 }
 
+// spaceHasOtherLogins reports whether another login is still in a shared team
+// space. In split-portal mode every login has its own space, so none does.
+// Without split portals ChatDelete(OnlyForMe) only removes this login while
+// another login remains; detaching the channels then would empty the space's
+// channels for the logins that stay. It uses the same user_portal membership
+// that the framework's ChatDelete check reads.
+func (c *MattermostClient) spaceHasOtherLogins(ctx context.Context, key networkid.PortalKey) (bool, error) {
+	if c.spaceHasOtherLoginsFn != nil {
+		return c.spaceHasOtherLoginsFn(ctx, key)
+	}
+	if c.UserLogin == nil || c.UserLogin.Bridge == nil {
+		return false, nil
+	}
+	br := c.UserLogin.Bridge
+	if br.Config != nil && br.Config.SplitPortals {
+		return false, nil
+	}
+	if br.DB == nil {
+		return false, nil
+	}
+	logins, err := br.GetUserLoginsInPortal(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	for _, login := range logins {
+		if login != nil && login.ID != c.UserLogin.ID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // detachSpaceChildren clears the parent link of every portal under a space, so
-// the space can be deleted without taking the channel rooms with it.
+// the space can be deleted without taking the channel rooms with it. It goes
+// through the framework's cached portals and Saves them: updating the database
+// rows directly would leave the cached portals with the old ParentKey, and
+// the next Save would write the parent back.
 func (c *MattermostClient) detachSpaceChildren(ctx context.Context, key networkid.PortalKey) error {
 	if c.detachChildrenFn != nil {
 		return c.detachChildrenFn(ctx, key)
@@ -175,28 +222,34 @@ func (c *MattermostClient) detachSpaceChildren(ctx context.Context, key networki
 	if c.UserLogin == nil || c.UserLogin.Bridge == nil || c.UserLogin.Bridge.DB == nil {
 		return nil
 	}
-	return detachChildren(ctx, c.UserLogin.Bridge.DB.Portal, key)
+	return detachChildren(ctx, c.UserLogin.Bridge, key)
 }
 
-// portalStore is the part of the portal table that detaching needs.
-type portalStore interface {
-	GetChildren(ctx context.Context, parentKey networkid.PortalKey) ([]*database.Portal, error)
-	Update(ctx context.Context, p *database.Portal) error
-}
-
-func detachChildren(ctx context.Context, store portalStore, key networkid.PortalKey) error {
-	children, err := store.GetChildren(ctx, key)
+func detachChildren(ctx context.Context, br *bridgev2.Bridge, key networkid.PortalKey) error {
+	children, err := br.GetChildPortals(ctx, key)
 	if err != nil {
 		return err
 	}
 	for _, child := range children {
-		if child.ParentKey != key {
+		if !clearSpaceParent(child, key) {
 			continue
 		}
-		child.ParentKey = networkid.PortalKey{}
-		if err := store.Update(ctx, child); err != nil {
+		if err := child.Save(ctx); err != nil {
 			return fmt.Errorf("detach %s: %w", child.ID, err)
 		}
 	}
 	return nil
+}
+
+// clearSpaceParent unlinks a child portal from its space in place on the
+// portal the framework has cached, so the following Save persists the change
+// and no later Save writes the old parent back. InSpace is cleared with it,
+// as it is when the framework changes a portal's parent.
+func clearSpaceParent(child *bridgev2.Portal, key networkid.PortalKey) bool {
+	if child == nil || child.ParentKey != key {
+		return false
+	}
+	child.ParentKey = networkid.PortalKey{}
+	child.InSpace = false
+	return true
 }
