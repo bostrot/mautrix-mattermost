@@ -66,7 +66,11 @@ func (m *MattermostConnector) GetDBMetaTypes() database.MetaTypes {
 }
 
 func (m *MattermostConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
-	return &bridgev2.NetworkGeneralCapabilities{}
+	return &bridgev2.NetworkGeneralCapabilities{
+		// Clients look for this before offering to change the remote profile
+		// (POST /v3/profile, set-profile); see profile.go.
+		Provisioning: bridgev2.ProvisioningCapabilities{ProfileUpdate: true},
+	}
 }
 
 func (m *MattermostConnector) GetConfig() (string, any, configupgrade.Upgrader) {
