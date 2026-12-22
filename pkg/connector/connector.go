@@ -22,6 +22,11 @@ import (
 type MattermostConnector struct {
 	Bridge *bridgev2.Bridge
 	Config *Config
+
+	// directMedia is set when bridgev2 enables direct media (see directmedia.go).
+	directMedia bool
+	// getUserLogin overrides the user login lookup for direct media downloads in tests.
+	getUserLogin func(ctx context.Context, id networkid.UserLoginID) (*bridgev2.UserLogin, error)
 }
 
 var _ bridgev2.NetworkConnector = (*MattermostConnector)(nil)

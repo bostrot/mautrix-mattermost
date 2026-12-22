@@ -57,6 +57,16 @@ func (c *MattermostClient) convertPost(ctx context.Context, intent bridgev2.Matr
 		if intent == nil {
 			continue // skip uploads when no intent available (unit tests)
 		}
+		if c.directMediaEnabled() {
+			if content := c.directMediaContent(ctx, fi); content != nil {
+				parts = append(parts, &bridgev2.ConvertedMessagePart{
+					ID:      attachmentPartID(fi.ID, len(parts)),
+					Type:    event.EventMessage,
+					Content: content,
+				})
+				continue
+			}
+		}
 		fileURL := fmt.Sprintf("%s/api/v4/files/%s", c.serverURL(), fi.ID)
 		req, err := http.NewRequestWithContext(ctx, "GET", fileURL, nil)
 		if err != nil {
@@ -109,15 +119,8 @@ func (c *MattermostClient) convertPost(ctx context.Context, intent bridgev2.Matr
 		if fi.Height > 0 {
 			content.Info.Height = fi.Height
 		}
-		// bridgev2 synthesizes missing thread-root event IDs with an empty part ID.
-		// The first successful upload gets that ID, even if an earlier upload failed.
-		// Existing bridged attachment IDs are unaffected.
-		partID := networkid.PartID("att_" + fi.ID)
-		if len(parts) == 0 {
-			partID = ""
-		}
 		parts = append(parts, &bridgev2.ConvertedMessagePart{
-			ID:      partID,
+			ID:      attachmentPartID(fi.ID, len(parts)),
 			Type:    event.EventMessage,
 			Content: content,
 		})
@@ -190,6 +193,18 @@ func (c *MattermostClient) convertPost(ctx context.Context, intent bridgev2.Matr
 		ThreadRoot: threadRoot,
 		Parts:      parts,
 	}, nil
+}
+
+// attachmentPartID returns the part ID of a file attachment.
+//
+// bridgev2 synthesizes missing thread-root event IDs with an empty part ID.
+// The first successful attachment gets that ID, even if an earlier one failed.
+// Existing bridged attachment IDs are unaffected.
+func attachmentPartID(fileID string, partsSoFar int) networkid.PartID {
+	if partsSoFar == 0 {
+		return ""
+	}
+	return networkid.PartID("att_" + fileID)
 }
 
 // resolveFiles returns the FileInfo list from post.Metadata.Files when present,
