@@ -92,6 +92,22 @@ The setting is read at connect, and every member's name is refreshed on the star
 sync, so a change applies to existing names at the next restart. An unknown value
 stops the bridge at startup with an error naming the option.
 
+## Your own profile
+
+You can change your own Mattermost profile picture and nickname from Matrix,
+with the `set-profile` command in the bridge bot's room or the provisioning
+API (`POST /_matrix/provision/v3/profile`):
+
+```
+set-profile <login ID> avatar mxc://example.org/abc   # set the picture (JPEG, PNG or GIF)
+set-profile <login ID> avatar                         # back to Mattermost's default picture
+set-profile <login ID> name Alex                      # set the nickname
+```
+
+The name goes to the Mattermost nickname, so your first and last name stay
+as they are. A field your server syncs from LDAP or SAML cannot be changed
+this way.
+
 ## Network icon
 
 `network.space_avatar` takes an MXC URI (`mxc://example.org/abc123`) to use as the

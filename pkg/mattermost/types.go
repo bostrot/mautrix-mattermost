@@ -118,6 +118,9 @@ type User struct {
 	LastName       string `json:"last_name"`
 	Nickname       string `json:"nickname"`
 	ProfilePicture string `json:"-"` // resolved from /api/v4/users/{id}/image
+	// LastPictureUpdate is when the profile picture last changed (ms); 0
+	// means it never did. A reset to the default picture is negative.
+	LastPictureUpdate int64 `json:"last_picture_update"`
 }
 
 // DisplayName returns the most human-readable name available.
