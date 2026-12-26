@@ -2,6 +2,9 @@ package connector
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -71,6 +74,69 @@ func TestRestoreNoticeQueuesResyncBeforeNotice(t *testing.T) {
 			info.Members.PowerLevels.Apply("", pl)
 			if pl.EventsDefault != 0 || pl.GetEventLevel(event.EventMessage) != 0 {
 				t.Fatalf("power levels after restoring: %+v", pl)
+			}
+		})
+	}
+}
+
+// After a bridge restart the channel cache usually has no entry for a channel
+// archived while the bridge was down (the sync does not list archived
+// channels). The restore notice must still fetch the channel once and queue
+// its resync before the notice, rather than letting the notice bounce.
+func TestRestoreNoticeAfterRestartFetchesChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		channels map[string]*mattermost.Channel
+	}{
+		{name: "cache missing"},
+		{name: "stale active cache", channels: map[string]*mattermost.Channel{
+			"c1": {ID: "c1", Type: "O", DisplayName: "Old Name"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fetches := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v4/channels/c1" {
+					http.NotFound(w, r)
+					return
+				}
+				fetches++
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"c1","team_id":"t1","type":"O","name":"town-square","display_name":"Town Square"}`)
+			}))
+			defer srv.Close()
+
+			c := &MattermostClient{
+				UserID:    "me",
+				Token:     "tok",
+				baseURL:   srv.URL,
+				UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "login"}},
+				channels:  tc.channels,
+			}
+			var order []string
+			c.queueChannelFn = func(ev bridgev2.RemoteEvent) { order = append(order, "resync") }
+			c.queuePostedFn = func(bridgev2.RemoteEvent) { order = append(order, "message") }
+
+			feed := make(chan any, 1)
+			feed <- &mattermost.PostedEvent{
+				Post: &mattermost.Post{
+					ID: "p1", UserID: "me", ChannelID: "c1", Type: "system_channel_restored",
+					Message: "Town Square was unarchived", CreateAt: 1000,
+				},
+				ChannelID: "c1", ChannelType: "O", ChannelName: "town-square",
+			}
+			close(feed)
+			c.processEvents(context.Background(), feed, nil, nil)
+
+			if fetches != 1 {
+				t.Fatalf("channel fetches = %d, want 1", fetches)
+			}
+			if len(order) != 2 || order[0] != "resync" || order[1] != "message" {
+				t.Fatalf("order = %v, want resync before message", order)
+			}
+			ch := c.channels["c1"]
+			if ch == nil || ch.DisplayName != "Town Square" || ch.DeleteAt != 0 {
+				t.Fatalf("cached channel = %+v, want fetched active channel", ch)
 			}
 		})
 	}

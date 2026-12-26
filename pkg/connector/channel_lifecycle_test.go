@@ -79,7 +79,7 @@ func TestChannelLifecycleProbe(t *testing.T) {
 
 // A channel_restored websocket event must reconnect like a poll-found restore;
 // other hints and inconclusive probes must not.
-func TestChannelLifecycleWorkerReconnectsOnRestore(t *testing.T) {
+func TestProcessLifecycleHintReconnect(t *testing.T) {
 	const missing = `{"id":"app.channel.get.existing.app_error","status_code":404}`
 	for _, tc := range []struct {
 		name          string
@@ -109,7 +109,6 @@ func TestChannelLifecycleWorkerReconnectsOnRestore(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			reconnects := make(chan struct{}, 4)
 			login := &bridgev2.UserLogin{UserLogin: &database.UserLogin{}}
 			channels := map[string]*mattermost.Channel{}
 			if tc.tracked {
@@ -117,8 +116,7 @@ func TestChannelLifecycleWorkerReconnectsOnRestore(t *testing.T) {
 			}
 			c := &MattermostClient{
 				UserLogin: login, baseURL: srv.URL, Token: "fixture", UserID: "user",
-				channels:    channels,
-				reconnectFn: func() { reconnects <- struct{}{} },
+				channels: channels,
 			}
 			if got := c.processLifecycleHint(context.Background(), channelLifecycleHint{channelID: "channel", allowDelete: tc.allowDelete}, func(bridgev2.RemoteEvent) {}); got != tc.wantReconnect {
 				t.Fatalf("reconnect=%v want %v", got, tc.wantReconnect)
