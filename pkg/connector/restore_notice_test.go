@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -137,6 +141,98 @@ func TestRestoreNoticeAfterRestartFetchesChannel(t *testing.T) {
 			ch := c.channels["c1"]
 			if ch == nil || ch.DisplayName != "Town Square" || ch.DeleteAt != 0 {
 				t.Fatalf("cached channel = %+v, want fetched active channel", ch)
+			}
+		})
+	}
+}
+
+// The fetch after a restore notice runs on the event loop, so a server that
+// does not answer must not hold up other messages past the limit. The notice
+// itself is still queued after a failed fetch, and the failure is logged
+// without the response body, message text or token.
+func TestRestoreNoticeFailedFetch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		warning string
+	}{
+		{
+			name:    "hanging server",
+			handler: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+			warning: "Could not fetch restored channel",
+		},
+		{
+			name: "server error",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "response-body", http.StatusInternalServerError)
+			},
+			warning: "Could not fetch restored channel",
+		},
+		{
+			name: "still archived",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"id":"c1","type":"O","delete_at":123}`)
+			},
+			warning: "Channel is still archived after restore notice",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			defer srv.Close()
+
+			c := &MattermostClient{
+				UserID:              "me",
+				Token:               "secret-token",
+				baseURL:             srv.URL,
+				UserLogin:           &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "login"}},
+				restoreFetchTimeout: 100 * time.Millisecond,
+			}
+			var queued []networkid.MessageID
+			resyncs := 0
+			c.queueChannelFn = func(bridgev2.RemoteEvent) { resyncs++ }
+			c.queuePostedFn = func(ev bridgev2.RemoteEvent) {
+				queued = append(queued, ev.(bridgev2.RemoteMessage).GetID())
+			}
+
+			feed := make(chan any, 2)
+			feed <- &mattermost.PostedEvent{
+				Post: &mattermost.Post{
+					ID: "p1", UserID: "me", ChannelID: "c1", Type: "system_channel_restored",
+					Message: "message-text", CreateAt: 1000,
+				},
+				ChannelID: "c1",
+			}
+			feed <- &mattermost.PostedEvent{
+				Post:      &mattermost.Post{ID: "p2", UserID: "me", ChannelID: "c2", CreateAt: 1001},
+				ChannelID: "c2",
+			}
+			close(feed)
+
+			var logs strings.Builder
+			logger := zerolog.New(&logs)
+			start := time.Now()
+			c.processEvents(logger.WithContext(context.Background()), feed, nil, nil)
+
+			// Far below the 30 s HTTP client timeout, with slack for slow runners.
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Fatalf("events took %s, want about the fetch limit", elapsed)
+			}
+			if len(queued) != 2 || queued[0] != "p1" || queued[1] != "p2" {
+				t.Fatalf("queued = %v, want the notice and the next message", queued)
+			}
+			if resyncs != 0 {
+				t.Fatalf("resyncs = %d, want 0", resyncs)
+			}
+			out := logs.String()
+			for _, want := range []string{`"level":"warn"`, `"channel_id":"c1"`, tc.warning} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("log %q does not contain %q", out, want)
+				}
+			}
+			for _, secret := range []string{"secret-token", "message-text", "response-body"} {
+				if strings.Contains(out, secret) {
+					t.Fatalf("log %q contains %q", out, secret)
+				}
 			}
 		})
 	}

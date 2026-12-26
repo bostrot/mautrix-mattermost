@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 // send messages in an archived channel's room. The bridge's own user keeps a
 // higher level, so the room stays readable and the bridge can keep syncing.
 const archivedChannelEventLevel = 50
+
+// defaultRestoreFetchTimeout bounds the channel fetch after a restore notice.
+// The fetch runs on the websocket event loop, so it delays every other channel.
+const defaultRestoreFetchTimeout = 5 * time.Second
 
 // channelPowerLevels makes a room match its Mattermost channel's lifecycle:
 // archived channels are read-only for ordinary users, active ones are not.
@@ -89,8 +94,31 @@ func (c *MattermostClient) restoreChannelFromNotice(ctx context.Context, postTyp
 	}
 	c.mu.Unlock()
 
-	ch, err := mattermost.GetChannelContext(ctx, c.serverURL(), c.Token, channelID)
-	if err != nil || ch == nil || ch.ID != channelID || ch.DeleteAt > 0 {
+	timeout := c.restoreFetchTimeout
+	if timeout <= 0 {
+		timeout = defaultRestoreFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ch, err := mattermost.GetChannelContext(fetchCtx, c.serverURL(), c.Token, channelID)
+	if err != nil {
+		warn := zerolog.Ctx(ctx).Warn().Str("channel_id", channelID)
+		// An HTTPError prints the response body, so log only its status.
+		var httpErr *mattermost.HTTPError
+		if errors.As(err, &httpErr) {
+			warn = warn.Int("status_code", httpErr.StatusCode)
+		} else {
+			warn = warn.Err(err)
+		}
+		warn.Msg("Could not fetch restored channel")
+		return nil
+	}
+	if ch.ID != channelID {
+		zerolog.Ctx(ctx).Warn().Str("channel_id", channelID).Msg("Could not fetch restored channel: unexpected channel in response")
+		return nil
+	}
+	if ch.DeleteAt > 0 {
+		zerolog.Ctx(ctx).Warn().Str("channel_id", channelID).Msg("Channel is still archived after restore notice")
 		return nil
 	}
 	restored := *ch

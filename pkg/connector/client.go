@@ -91,6 +91,8 @@ type MattermostClient struct {
 	queueTeamFn func(bridgev2.RemoteEvent)
 	// queueChannelFn overrides channel resync delivery in tests.
 	queueChannelFn func(bridgev2.RemoteEvent)
+	// restoreFetchTimeout overrides defaultRestoreFetchTimeout in tests.
+	restoreFetchTimeout time.Duration
 }
 
 var _ bridgev2.NetworkAPI = (*MattermostClient)(nil)
@@ -334,8 +336,8 @@ func (c *MattermostClient) processEvents(ctx context.Context, events <-chan any,
 			// A restore notice can arrive before the lifecycle resync lifts
 			// the archive overrides. Queue the resync first, for whichever
 			// account restored the channel, so the notice is not refused.
-			// Do this before pre-seeding the cache below: a missing cache
-			// entry must lead to fetching the restored channel.
+			// The channel is fetched unless the cache has it as archived,
+			// so both a missing and an active cache entry trigger a fetch.
 			if restored := c.restoreChannelFromNotice(ctx, evt.Post.Type, evt.ChannelID); restored != nil {
 				c.queueChannelResync(restored)
 			}
