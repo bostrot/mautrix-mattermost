@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"strconv"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -123,15 +124,24 @@ func (c *MattermostClient) userInfo(u *mattermost.User) *bridgev2.UserInfo {
 	name := c.displayName(u)
 	info := &bridgev2.UserInfo{Name: &name}
 
-	// Profile picture: fetched via the authenticated image endpoint. The ID
-	// is stable per user, so repeating it does not re-upload the image.
+	// Profile picture: fetched via the authenticated image endpoint.
 	avatarURL := mattermost.ProfileImageURL(c.serverURL(), u.ID)
 	token := c.Token
 	info.Avatar = &bridgev2.Avatar{
-		ID: networkid.AvatarID(u.ID + "_avatar"),
+		ID: userAvatarID(u),
 		Get: func(ctx context.Context) ([]byte, error) {
 			return fetchImage(ctx, avatarURL, token)
 		},
 	}
 	return info
+}
+
+// userAvatarID changes with the picture, so a new picture replaces the old
+// one on the ghost and an unchanged one is not fetched again. A user whose
+// picture never changed keeps the ID older versions of the bridge used.
+func userAvatarID(u *mattermost.User) networkid.AvatarID {
+	if u.LastPictureUpdate == 0 {
+		return networkid.AvatarID(u.ID + "_avatar")
+	}
+	return networkid.AvatarID(u.ID + "_avatar_" + strconv.FormatInt(u.LastPictureUpdate, 10))
 }
